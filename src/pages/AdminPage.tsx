@@ -72,7 +72,7 @@ const ADMIN_TAB_TITLES: Record<AdminTab, string> = {
 };
 
 export const AdminPage: React.FC = () => {
-  const { user, apiFetch, addToast, config, refreshConfig, refreshUser } = useApp();
+  const { user, token, apiFetch, addToast, config, refreshConfig, refreshUser } = useApp();
   const isSuperAdmin = user?.role === 'superadmin';
   const [activeTab, setActiveTab] = useState<AdminTab>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -786,6 +786,33 @@ export const AdminPage: React.FC = () => {
       addToast('error', msg);
     } finally {
       setBackupLoading(false);
+    }
+  };
+
+  const handleDownloadAttachment = async (att: { id: number; originalName: string }) => {
+    try {
+      const activeToken = token || sessionStorage.getItem('na_token');
+      const res = await fetch(`/api/admin/attachments/${att.id}/download`, {
+        headers: activeToken ? { Authorization: `Bearer ${activeToken}` } : {},
+      });
+      if (!res.ok) {
+        if (res.status === 401) {
+          await apiFetch('/api/auth/me');
+        }
+        const errData = await res.json().catch(() => null);
+        throw new Error(errData?.error || 'Erro ao baixar anexo.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = att.originalName || `anexo-${att.id}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      addToast('error', err.message || 'Erro ao baixar anexo.');
     }
   };
 
@@ -2032,14 +2059,15 @@ export const AdminPage: React.FC = () => {
                           <td className="px-4 py-3 text-xs">{att.uploadedBy}</td>
                           <td className="px-4 py-3 text-right">
                             <div className="inline-flex items-center gap-1.5">
-                              <a
-                                href={`/api/admin/attachments/${att.id}/download`}
+                              <button
+                                type="button"
+                                onClick={() => handleDownloadAttachment(att)}
                                 data-testid={`download-attachment-${att.id}`}
                                 className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-indigo-600"
                                 title="Baixar"
                               >
                                 <Download className="w-4 h-4" />
-                              </a>
+                              </button>
                               <button
                                 type="button"
                                 onClick={() =>

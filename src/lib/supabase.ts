@@ -15,6 +15,7 @@ export const supabase: SupabaseClient | null =
   supabaseUrl && supabaseAnonKey
     ? createClient(supabaseUrl, supabaseAnonKey, {
         auth: {
+          storage: typeof window !== 'undefined' ? window.sessionStorage : undefined,
           persistSession: true,
           autoRefreshToken: true,
           detectSessionInUrl: true,

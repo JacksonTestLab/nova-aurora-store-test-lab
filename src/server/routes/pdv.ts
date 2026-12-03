@@ -28,6 +28,139 @@ async function getActiveRegister(operatorId: number) {
   return rows[0] || null;
 }
 
+function getDraftKey(operatorId: number): string {
+  return `pdv_draft_${operatorId}`;
+}
+
+router.get('/draft', async (req: AuthRequest, res) => {
+  try {
+    const key = getDraftKey(req.user!.id);
+    const row = await repo.findOneWhere('lab_settings', { key });
+    if (!row?.value) {
+      return res.json({ draft: null });
+    }
+    const parsed = JSON.parse(row.value);
+    const rawItems = Array.isArray(parsed?.items) ? parsed.items : [];
+    const hydratedItems = [];
+    for (const item of rawItems) {
+      const productId = Number(item?.productId);
+      const quantity = Math.max(1, Math.floor(Number(item?.quantity) || 1));
+      if (!productId) continue;
+      const prod = await repo.findOneWhere('products', { id: productId });
+      if (!prod || prod.status !== 'ativo' || prod.stock <= 0) continue;
+      hydratedItems.push({
+        productId: prod.id,
+        code: prod.code,
+        name: prod.name,
+        priceCents: prod.priceCents,
+        stock: prod.stock,
+        quantity: Math.min(quantity, prod.stock),
+      });
+    }
+
+    const paymentParts = Array.isArray(parsed?.paymentParts)
+      ? parsed.paymentParts
+          .filter((p: any) => p?.method && Number(p?.amountCents) > 0)
+          .map((p: any) => ({
+            method: sanitizeText(String(p.method)),
+            amountCents: Math.round(Number(p.amountCents)),
+          }))
+      : [];
+
+    const draft = {
+      items: hydratedItems,
+      customerCpf: typeof parsed?.customerCpf === 'string' ? parsed.customerCpf : '',
+      customerName: typeof parsed?.customerName === 'string' ? parsed.customerName : '',
+      discountPercent: typeof parsed?.discountPercent === 'string' ? parsed.discountPercent : '0',
+      selectedMethod: typeof parsed?.selectedMethod === 'string' ? parsed.selectedMethod : 'Dinheiro',
+      paymentParts,
+      updatedAt: parsed?.updatedAt || null,
+    };
+
+    const hasContent =
+      draft.items.length > 0 ||
+      Boolean(draft.customerCpf.trim()) ||
+      Boolean(draft.customerName.trim()) ||
+      draft.paymentParts.length > 0 ||
+      Number(draft.discountPercent) > 0;
+
+    return res.json({ draft: hasContent ? draft : null });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao carregar rascunho do PDV.' });
+  }
+});
+
+router.put('/draft', async (req: AuthRequest, res) => {
+  try {
+    const key = getDraftKey(req.user!.id);
+    const items = Array.isArray(req.body?.items)
+      ? req.body.items
+          .filter((i: any) => Number(i?.productId) > 0 && Number(i?.quantity) > 0)
+          .map((i: any) => ({
+            productId: Number(i.productId),
+            quantity: Math.max(1, Math.floor(Number(i.quantity))),
+          }))
+      : [];
+    const customerCpf = sanitizeText(String(req.body?.customerCpf || ''));
+    const customerName = sanitizeText(String(req.body?.customerName || ''));
+    const discountPercent = String(req.body?.discountPercent ?? '0').slice(0, 10);
+    const selectedMethod = sanitizeText(String(req.body?.selectedMethod || 'Dinheiro'));
+    const paymentParts = Array.isArray(req.body?.paymentParts)
+      ? req.body.paymentParts
+          .filter((p: any) => p?.method && Number(p?.amountCents) > 0)
+          .map((p: any) => ({
+            method: sanitizeText(String(p.method)),
+            amountCents: Math.round(Number(p.amountCents)),
+          }))
+      : [];
+
+    const hasContent =
+      items.length > 0 ||
+      Boolean(customerCpf) ||
+      Boolean(customerName) ||
+      paymentParts.length > 0 ||
+      Number(discountPercent) > 0;
+
+    if (!hasContent) {
+      await repo.deleteWhere('lab_settings', { key });
+      return res.json({ saved: false, draft: null });
+    }
+
+    const payload = {
+      items,
+      customerCpf,
+      customerName,
+      discountPercent,
+      selectedMethod,
+      paymentParts,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await repo.upsertRow(
+      'lab_settings',
+      {
+        key,
+        value: JSON.stringify(payload),
+        updatedAt: new Date(),
+      },
+      'key'
+    );
+
+    return res.json({ saved: true, draft: payload });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao salvar rascunho do PDV.' });
+  }
+});
+
+router.delete('/draft', async (req: AuthRequest, res) => {
+  try {
+    await repo.deleteWhere('lab_settings', { key: getDraftKey(req.user!.id) });
+    return res.json({ cleared: true });
+  } catch {
+    return res.status(500).json({ error: 'Erro ao limpar rascunho do PDV.' });
+  }
+});
+
 router.get('/register/current', async (req: AuthRequest, res) => {
   try {
     const reg = await getActiveRegister(req.user!.id);
@@ -345,6 +478,7 @@ router.post('/sales', async (req: AuthRequest, res) => {
       orderId: createdOrder.id,
     });
 
+    await repo.deleteWhere('lab_settings', { key: getDraftKey(req.user!.id) });
     await logAudit(req.user, 'PDV_SALE', 'orders', `Venda PDV ${orderNumber} finalizada.`);
 
     return res.status(201).json({

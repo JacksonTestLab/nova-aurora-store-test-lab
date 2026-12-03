@@ -581,6 +581,37 @@ export const openApiSpec = {
         responses: { '200': { description: 'Sessão encerrada com sucesso' } },
       },
     },
+    '/api/auth/refresh': {
+      post: {
+        tags: ['Autenticação'],
+        security: [{ bearerAuth: [] }],
+        summary: 'Renovar token de acesso enquanto usuário ativo',
+        responses: {
+          '200': { description: 'Novo token emitido' },
+          '401': jsonError('Não autenticado ou token expirado', 'Sessão expirada ou token inválido.'),
+        },
+      },
+    },
+    '/api/auth/idle-logout': {
+      post: {
+        tags: ['Autenticação'],
+        security: [{ bearerAuth: [] }],
+        summary: 'Registrar encerramento de sessão por inatividade',
+        requestBody: {
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  deviceTimestamp: { type: 'string', example: '03/12/2026 14:30:00' },
+                },
+              },
+            },
+          },
+        },
+        responses: { '200': { description: 'Logout por inatividade registrado em auditoria' } },
+      },
+    },
 
     // ======================== PRODUTOS ========================
     '/api/admin/products': {
@@ -1795,6 +1826,26 @@ export const openApiSpec = {
         security: [{ bearerAuth: [] }],
         summary: 'Registrar venda presencial no balcão',
         responses: { '201': { description: 'Venda finalizada' }, '400': jsonError('Caixa fechado ou estoque insuficiente', 'Caixa fechado! Abra o caixa antes de registrar uma venda.'), ...standardAuthErrors },
+      },
+    },
+    '/api/pdv/draft': {
+      get: {
+        tags: ['PDV'],
+        security: [{ bearerAuth: [] }],
+        summary: 'Obter rascunho de venda em andamento do operador',
+        responses: { '200': { description: 'Rascunho atual ou null' }, ...standardAuthErrors },
+      },
+      put: {
+        tags: ['PDV'],
+        security: [{ bearerAuth: [] }],
+        summary: 'Salvar rascunho de venda em andamento no PDV',
+        responses: { '200': { description: 'Rascunho salvo com sucesso' }, ...standardAuthErrors },
+      },
+      delete: {
+        tags: ['PDV'],
+        security: [{ bearerAuth: [] }],
+        summary: 'Limpar rascunho de venda do operador no PDV',
+        responses: { '200': { description: 'Rascunho removido' }, ...standardAuthErrors },
       },
     },
 

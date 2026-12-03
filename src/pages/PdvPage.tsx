@@ -44,10 +44,11 @@ interface PaymentPart {
 }
 
 export const PdvPage: React.FC = () => {
-  const { apiFetch, addToast, config } = useApp();
+  const { apiFetch, addToast, config, registerBeforeIdleLogout } = useApp();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const discountInputRef = useRef<HTMLInputElement>(null);
   const paymentInputRef = useRef<HTMLInputElement>(null);
+  const draftLoadedRef = useRef(false);
 
   useEffect(() => {
     document.title = 'PDV | Nova Aurora Store';
@@ -121,10 +122,81 @@ export const PdvPage: React.FC = () => {
     [apiFetch]
   );
 
+  const loadDraft = useCallback(async () => {
+    try {
+      const data = await apiFetch<{ draft: any | null }>('/api/pdv/draft');
+      if (data?.draft) {
+        if (Array.isArray(data.draft.items)) setCart(data.draft.items);
+        if (typeof data.draft.customerCpf === 'string') setCustomerCpf(data.draft.customerCpf);
+        if (typeof data.draft.customerName === 'string') setCustomerName(data.draft.customerName);
+        if (typeof data.draft.discountPercent === 'string') {
+          setDiscountPercent(data.draft.discountPercent);
+        }
+        if (typeof data.draft.selectedMethod === 'string') {
+          setSelectedMethod(data.draft.selectedMethod);
+        }
+        if (Array.isArray(data.draft.paymentParts)) {
+          setPaymentParts(data.draft.paymentParts);
+        }
+        addToast('info', 'Rascunho de venda anterior restaurado.');
+      }
+    } catch {
+      // ignore
+    } finally {
+      draftLoadedRef.current = true;
+    }
+  }, [apiFetch, addToast]);
+
   useEffect(() => {
     loadRegister();
     loadProducts('');
-  }, [loadRegister, loadProducts]);
+    loadDraft();
+  }, [loadRegister, loadProducts, loadDraft]);
+
+  const latestDraftPayload = useMemo(
+    () => ({
+      items: cart.map((c) => ({ productId: c.productId, quantity: c.quantity })),
+      customerCpf,
+      customerName,
+      discountPercent,
+      selectedMethod,
+      paymentParts,
+    }),
+    [cart, customerCpf, customerName, discountPercent, selectedMethod, paymentParts]
+  );
+
+  const latestDraftRef = useRef(latestDraftPayload);
+  useEffect(() => {
+    latestDraftRef.current = latestDraftPayload;
+  }, [latestDraftPayload]);
+
+  // Debounced auto-save do rascunho no servidor
+  useEffect(() => {
+    if (!draftLoadedRef.current) return;
+    const timer = window.setTimeout(() => {
+      apiFetch('/api/pdv/draft', {
+        method: 'PUT',
+        body: JSON.stringify(latestDraftRef.current),
+      }).catch(() => {
+        // ignore background draft save error
+      });
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [apiFetch, latestDraftPayload]);
+
+  // Garante persistência imediata do rascunho antes de logout por inatividade
+  useEffect(() => {
+    registerBeforeIdleLogout(async () => {
+      if (!draftLoadedRef.current) return;
+      await apiFetch('/api/pdv/draft', {
+        method: 'PUT',
+        body: JSON.stringify(latestDraftRef.current),
+      });
+    });
+    return () => {
+      registerBeforeIdleLogout(null);
+    };
+  }, [apiFetch, registerBeforeIdleLogout]);
 
   // Auto focus search input when register is open
   useEffect(() => {
@@ -394,6 +466,10 @@ export const PdvPage: React.FC = () => {
       setCloseRegModal(false);
       setCart([]);
       setPaymentParts([]);
+      setCustomerCpf('');
+      setCustomerName('');
+      setDiscountPercent('0');
+      apiFetch('/api/pdv/draft', { method: 'DELETE' }).catch(() => {});
       loadRegister();
     } catch (err: any) {
       addToast('error', err.message);

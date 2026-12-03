@@ -12,6 +12,7 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { isIntendedPathAllowedForRole } from '../utils/redirect';
 import { isValidCPF, isValidEmail, maskCPF } from '../utils/validators';
 
 interface LabCredential {
@@ -55,7 +56,18 @@ const LAB_ACCOUNTS: LabCredential[] = [
 ];
 
 export const LoginPage: React.FC = () => {
-  const { config, login, loginWithGoogle, register, apiFetch, navigate, addToast } = useApp();
+  const {
+    config,
+    login,
+    loginWithGoogle,
+    register,
+    apiFetch,
+    navigate,
+    addToast,
+    sessionExpiredMessage,
+    clearSessionExpiredMessage,
+    consumeIntendedPath,
+  } = useApp();
   const [tab, setTab] = useState<'login' | 'register' | 'recover'>('login');
 
   useEffect(() => {
@@ -103,6 +115,12 @@ export const LoginPage: React.FC = () => {
   };
 
   const redirectByRole = (role: string) => {
+    clearSessionExpiredMessage();
+    const intended = consumeIntendedPath();
+    if (intended && isIntendedPathAllowedForRole(intended, role)) {
+      navigate(intended);
+      return;
+    }
     if (role === 'admin' || role === 'superadmin') navigate('/admin');
     else if (role === 'caixa') navigate('/pdv');
     else navigate('/loja');
@@ -287,6 +305,17 @@ export const LoginPage: React.FC = () => {
           </div>
 
           {/* Feedback Banners */}
+          {sessionExpiredMessage && (
+            <div
+              role="alert"
+              data-testid="session-expired-message"
+              className="mb-5 p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-sm flex items-start gap-2.5"
+            >
+              <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>{sessionExpiredMessage}</span>
+            </div>
+          )}
+
           {formError && (
             <div
               role="alert"

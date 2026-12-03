@@ -90,8 +90,6 @@ export const requireAuth = async (
   let token: string | null = null;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     token = authHeader.slice(7).trim();
-  } else {
-    token = parseCookieToken(req.headers.cookie);
   }
 
   if (!token) {

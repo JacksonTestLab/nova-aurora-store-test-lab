@@ -16,6 +16,7 @@ import {
   supabaseAdmin,
   verifySupabaseAccessToken,
 } from '../../lib/supabase-server.ts';
+import { formatDateTimeBR } from '../../utils/date.ts';
 import {
   isValidCPF,
   isValidEmail,
@@ -28,11 +29,29 @@ const router = Router();
 const LOCKOUT_MAX_ATTEMPTS = 5;
 const LOCKOUT_MINUTES = 5;
 
-function setAuthCookie(res: any, token: string) {
-  res.cookie('na_token', token, {
+function getAccessTokenExpiresInSeconds(): number {
+  const raw = Number(
+    process.env.ACCESS_TOKEN_TIMEOUT_MINUTES ||
+      process.env.IDLE_TIMEOUT_MINUTES ||
+      process.env.VITE_IDLE_TIMEOUT_MINUTES
+  );
+  if (!Number.isFinite(raw) || raw <= 0) {
+    return 20 * 60; // 20 minutos padrão (entre 15 e 30 min)
+  }
+  const baseSeconds = Math.min(30 * 60, Math.max(60, Math.round(raw * 60)));
+  // Pequena margem para renovação quando configurado em janelas curtas de QA (1-2 min)
+  return baseSeconds <= 120 ? baseSeconds + 15 : baseSeconds;
+}
+
+function signAccessToken(payload: { userId: number; role: string; email: string }): string {
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: getAccessTokenExpiresInSeconds() });
+}
+
+function clearAuthCookie(res: any) {
+  res.clearCookie('na_token', {
     httpOnly: true,
     sameSite: 'lax',
-    maxAge: 8 * 60 * 60 * 1000, // 8h
+    secure: process.env.NODE_ENV === 'production',
     path: '/',
   });
 }
@@ -149,13 +168,13 @@ router.post('/auth/login', async (req, res) => {
     );
 
     const effectiveRole = isSuperAdminRecord(user) ? 'superadmin' : user.role;
-    const token = jwt.sign(
-      { userId: user.id, role: effectiveRole, email: user.email },
-      JWT_SECRET,
-      { expiresIn: '8h' }
-    );
+    const token = signAccessToken({
+      userId: user.id,
+      role: effectiveRole,
+      email: user.email,
+    });
 
-    setAuthCookie(res, token);
+    clearAuthCookie(res);
     await logAudit(
       { email: user.email, role: effectiveRole },
       'LOGIN_SUCCESS',
@@ -202,12 +221,13 @@ router.post('/auth/firebase', async (req, res) => {
       return res.status(403).json({ error: 'Conta inativa.' });
     }
 
-    const token = jwt.sign(
-      { userId: userRecord.id, role: userRecord.role, email: userRecord.email },
-      JWT_SECRET,
-      { expiresIn: '8h' }
-    );
-    setAuthCookie(res, token);
+    const effectiveRole = isSuperAdminRecord(userRecord) ? 'superadmin' : userRecord.role;
+    const token = signAccessToken({
+      userId: userRecord.id,
+      role: effectiveRole,
+      email: userRecord.email,
+    });
+    clearAuthCookie(res);
     return res.json({ user: toSafeUser(userRecord), token });
   } catch (err) {
     console.error('Firebase auth error:', err);
@@ -257,17 +277,18 @@ router.post('/auth/supabase', async (req, res) => {
       return res.status(403).json({ error: 'Conta inativa.' });
     }
 
-    const token = jwt.sign(
-      { userId: userRecord.id, role: userRecord.role, email: userRecord.email },
-      JWT_SECRET,
-      { expiresIn: '8h' }
-    );
-    setAuthCookie(res, token);
+    const effectiveRole = isSuperAdminRecord(userRecord) ? 'superadmin' : userRecord.role;
+    const token = signAccessToken({
+      userId: userRecord.id,
+      role: effectiveRole,
+      email: userRecord.email,
+    });
+    clearAuthCookie(res);
     await logAudit(
-      { email: userRecord.email, role: userRecord.role },
+      { email: userRecord.email, role: effectiveRole },
       'LOGIN_SUPABASE',
       'auth',
-      `Autenticação via Supabase Auth (${userRecord.role}).`
+      `Autenticação via Supabase Auth (${effectiveRole}).`
     );
     return res.json({ user: toSafeUser(userRecord), token });
   } catch (err) {
@@ -347,12 +368,12 @@ router.post('/auth/register', async (req, res) => {
       }
     }
 
-    const token = jwt.sign(
-      { userId: created.id, role: created.role, email: created.email },
-      JWT_SECRET,
-      { expiresIn: '8h' }
-    );
-    setAuthCookie(res, token);
+    const token = signAccessToken({
+      userId: created.id,
+      role: created.role,
+      email: created.email,
+    });
+    clearAuthCookie(res);
     await logAudit({ email: created.email, role: created.role }, 'REGISTER', 'users', 'Novo cliente cadastrado.');
 
     return res.status(201).json({ user: toSafeUser(created), token });
@@ -375,8 +396,81 @@ router.post('/auth/recover-password', async (req, res) => {
 });
 
 router.post('/auth/logout', (_req, res) => {
-  res.clearCookie('na_token', { path: '/' });
+  clearAuthCookie(res);
   return res.json({ message: 'Sessão encerrada com sucesso.' });
+});
+
+router.post('/auth/refresh', requireAuth, (req: AuthRequest, res) => {
+  const u = req.user!;
+  const token = signAccessToken({
+    userId: u.id,
+    role: u.role,
+    email: u.email,
+  });
+  clearAuthCookie(res);
+  return res.json({ user: u, token });
+});
+
+router.post('/auth/idle-logout', async (req, res) => {
+  clearAuthCookie(res);
+  let actor: { email: string; role: string } | undefined;
+
+  const authHeader = req.headers.authorization;
+  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  if (token) {
+    try {
+      const decoded = jwt.verify(token, JWT_SECRET, { ignoreExpiration: true }) as {
+        userId?: number;
+        role?: string;
+        email?: string;
+      };
+      let found = decoded.userId ? await repo.findOneWhere('users', { id: decoded.userId }) : null;
+      if (!found && decoded.email) {
+        found = await repo.findOneWhere('users', { email: decoded.email.toLowerCase() });
+      }
+      if (found) {
+        const safe = toSafeUser(found);
+        actor = { email: safe.email, role: safe.role };
+      } else if (decoded.email) {
+        actor = { email: decoded.email.toLowerCase(), role: decoded.role || 'cliente' };
+      }
+    } catch {
+      // Fallback: attempt Supabase/Firebase identification if non-local JWT
+      try {
+        const sbUser = await verifySupabaseAccessToken(token);
+        if (sbUser?.email) {
+          actor = { email: sbUser.email.toLowerCase(), role: 'cliente' };
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const rawDeviceTs = String(req.body?.deviceTimestamp || '').trim();
+  const timestampStr = /^\d{2}\/\d{2}\/\d{4} \d{2}:\d{2}:\d{2}$/.test(rawDeviceTs)
+    ? rawDeviceTs
+    : formatDateTimeBR(new Date());
+
+  if (actor) {
+    const actorLabel = isSuperAdminRecord(actor) ? 'Super Admin' : actor.email;
+    await logAudit(
+      actor,
+      'IDLE_LOGOUT',
+      'auth',
+      `Sessão encerrada por inatividade — Usuário: ${actorLabel} (${actor.role}) — ${timestampStr}`
+    );
+  } else {
+    await logAudit(
+      { email: 'sessao_expirada', role: 'guest' },
+      'IDLE_LOGOUT',
+      'auth',
+      `Sessão encerrada por inatividade — ${timestampStr}`
+    );
+  }
+
+  return res.json({ message: 'Sessão encerrada por inatividade.' });
 });
 
 router.get('/auth/me', requireAuth, (req: AuthRequest, res) => {

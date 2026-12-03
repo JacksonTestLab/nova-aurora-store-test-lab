@@ -5,6 +5,7 @@ import { TopShell } from './components/TopShell';
 import { Footer } from './components/Footer';
 import { ToastContainer } from './components/ToastContainer';
 import { AccessDeniedPage } from './components/AccessDeniedPage';
+import { IdleWarningModal } from './components/IdleWarningModal';
 import { LoginPage } from './pages/LoginPage';
 import { AdminPage } from './pages/AdminPage';
 import { PdvPage } from './pages/PdvPage';
@@ -12,10 +13,36 @@ import { StorePage } from './pages/StorePage';
 import { LabGuidePage } from './pages/LabGuidePage';
 
 const AppRouter: React.FC = () => {
-  const { user, authLoading, currentPath } = useApp();
+  const {
+    user,
+    authLoading,
+    currentPath,
+    navigate,
+    saveIntendedPath,
+    idleWarningOpen,
+    idleCountdownSeconds,
+    extendingSession,
+    extendSession,
+    logout,
+  } = useApp();
 
   // Normalize path
   const cleanPath = currentPath.split('?')[0];
+  const currentSearch = typeof window !== 'undefined' ? window.location.search : '';
+  const searchParams = new URLSearchParams(currentSearch);
+  const storeTab = searchParams.get('tab') || '';
+
+  const requiresAuth =
+    cleanPath === '/admin' ||
+    cleanPath === '/pdv' ||
+    (cleanPath === '/loja' && ['conta', 'pedidos', 'favoritos'].includes(storeTab));
+
+  React.useEffect(() => {
+    if (!authLoading && !user && requiresAuth) {
+      saveIntendedPath(`${cleanPath}${currentSearch}`);
+      navigate('/login');
+    }
+  }, [authLoading, user, requiresAuth, cleanPath, currentSearch, saveIntendedPath, navigate]);
 
   let areaTitle = 'Autenticação';
   let pageDocTitle = 'Nova Aurora Store';
@@ -27,8 +54,13 @@ const AppRouter: React.FC = () => {
     content = <LabGuidePage />;
   } else if (cleanPath === '/loja' || cleanPath.startsWith('/loja/')) {
     areaTitle = 'Vitrine Online';
-    pageDocTitle = 'Vitrine | Nova Aurora Store';
-    content = <StorePage />;
+    if (!user && ['conta', 'pedidos', 'favoritos'].includes(storeTab)) {
+      pageDocTitle = 'Nova Aurora Store';
+      content = <LoginPage />;
+    } else {
+      pageDocTitle = 'Vitrine | Nova Aurora Store';
+      content = <StorePage />;
+    }
   } else if (cleanPath === '/admin') {
     areaTitle = 'Administração';
     if (!user) {
@@ -102,6 +134,17 @@ const AppRouter: React.FC = () => {
       {content}
       <Footer />
       <ToastContainer />
+      <IdleWarningModal
+        open={Boolean(user && idleWarningOpen)}
+        countdownSeconds={idleCountdownSeconds}
+        extending={extendingSession}
+        onContinue={() => {
+          void extendSession();
+        }}
+        onLogout={() => {
+          void logout();
+        }}
+      />
     </div>
   );
 };

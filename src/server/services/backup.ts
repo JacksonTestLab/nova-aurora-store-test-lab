@@ -144,7 +144,9 @@ export async function generateBackupPayload(
   // Super Admin must remain invisible and NEVER appear in exported backups
   const superIds = new Set(rawUsers.filter((u) => isSuperAdminRecord(u)).map((u) => u.id));
   const users = rawUsers.filter((u) => !superIds.has(u.id));
-  const lab_settings = rawSettings.filter((s) => !INTERNAL_SETTINGS_KEYS.has(s.key));
+  const lab_settings = rawSettings.filter(
+    (s) => !INTERNAL_SETTINGS_KEYS.has(s.key) && !String(s.key || '').startsWith('pdv_draft_')
+  );
 
   const data: BackupDataPayload = {
     users,
