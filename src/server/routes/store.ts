@@ -18,6 +18,11 @@ import {
 
 const router = Router();
 
+function parsePositiveId(raw: unknown): number | null {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
 // --- PUBLIC STOREFRONT ---
 router.get('/categories', async (_req, res) => {
   try {
@@ -91,7 +96,8 @@ router.get('/products', async (req, res) => {
 
 router.get('/products/:id', async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de produto inválido.' });
     const prod = await repo.findOneWhere('products', { id });
     if (!prod || prod.status !== 'ativo') {
       return res.status(404).json({ error: 'Produto não encontrado.' });
@@ -159,8 +165,14 @@ router.get('/cart', requireAuth, async (req: AuthRequest, res) => {
 
 router.post('/cart', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const productId = Number(req.body?.productId);
-    const quantity = Math.max(1, Number(req.body?.quantity || 1));
+    const productId = parsePositiveId(req.body?.productId);
+    const quantity = Number(req.body?.quantity ?? 1);
+    if (!productId) {
+      return res.status(400).json({ error: 'Informe um productId válido.' });
+    }
+    if (!Number.isInteger(quantity) || quantity < 1) {
+      return res.status(400).json({ error: 'A quantidade deve ser um número inteiro maior ou igual a 1.' });
+    }
 
     const prod = await repo.findOneWhere('products', { id: productId });
     if (!prod || prod.status !== 'ativo') {
@@ -204,26 +216,36 @@ router.post('/cart', requireAuth, async (req: AuthRequest, res) => {
 
 router.patch('/cart/:productId', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const productId = Number(req.params.productId);
+    const productId = parsePositiveId(req.params.productId);
+    if (!productId) return res.status(400).json({ error: 'ID de produto inválido.' });
     const quantity = Number(req.body?.quantity);
-    if (Number.isNaN(quantity) || quantity < 1) {
-      return res.status(400).json({ error: 'A quantidade mínima é 1.' });
+    if (!Number.isInteger(quantity) || quantity < 1) {
+      return res.status(400).json({ error: 'A quantidade mínima é 1 (número inteiro).' });
     }
     const prod = await repo.findOneWhere('products', { id: productId });
-    if (!prod) return res.status(404).json({ error: 'Produto não encontrado.' });
+    if (!prod || prod.status !== 'ativo') {
+      return res.status(404).json({ error: 'Produto não encontrado.' });
+    }
+    const existing = await repo.findOneWhere('cart_items', {
+      userId: req.user!.id,
+      productId,
+    });
+    if (!existing) {
+      return res.status(404).json({ error: 'Item não encontrado no seu carrinho.' });
+    }
     if (quantity > prod.stock) {
       return res.status(400).json({
         error: `Estoque insuficiente. Máximo disponível: ${prod.stock}.`,
       });
     }
 
-    await repo.updateWhere(
+    const [updated] = await repo.updateWhere(
       'cart_items',
       { userId: req.user!.id, productId },
       { quantity, updatedAt: new Date() }
     );
 
-    return res.json({ message: 'Quantidade atualizada.' });
+    return res.json({ message: 'Quantidade atualizada.', item: updated });
   } catch (err) {
     return res.status(500).json({ error: 'Erro ao atualizar carrinho.' });
   }
@@ -231,8 +253,12 @@ router.patch('/cart/:productId', requireAuth, async (req: AuthRequest, res) => {
 
 router.delete('/cart/:productId', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const productId = Number(req.params.productId);
-    await repo.deleteWhere('cart_items', { userId: req.user!.id, productId });
+    const productId = parsePositiveId(req.params.productId);
+    if (!productId) return res.status(400).json({ error: 'ID de produto inválido.' });
+    const deleted = await repo.deleteWhere('cart_items', { userId: req.user!.id, productId });
+    if (!deleted || deleted.length === 0) {
+      return res.status(404).json({ error: 'Item não encontrado no seu carrinho.' });
+    }
     return res.json({ message: 'Item removido do carrinho.' });
   } catch (err) {
     return res.status(500).json({ error: 'Erro ao remover item.' });
@@ -433,12 +459,91 @@ router.get('/orders', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+router.get('/orders/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de pedido inválido.' });
+
+    const order = await repo.findOneWhere('orders', { id });
+    if (!order) return res.status(404).json({ error: 'Pedido não encontrado.' });
+
+    if (
+      order.customerId !== req.user!.id &&
+      !['admin', 'superadmin'].includes(req.user!.role)
+    ) {
+      return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outro cliente.' });
+    }
+
+    const items = await repo.findWhere('order_items', { orderId: id });
+    return res.json({ order: { ...order, items } });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao consultar detalhes do pedido.' });
+  }
+});
+
 router.post('/orders/:id/cancel', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
-    const order = await repo.findOneWhere('orders', { id, customerId: req.user!.id });
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de pedido inválido.' });
 
+    const order = await repo.findOneWhere('orders', { id });
     if (!order) return res.status(404).json({ error: 'Pedido não encontrado.' });
+    if (order.customerId !== req.user!.id) {
+      return res.status(403).json({ error: 'Acesso negado: você não pode cancelar o pedido de outro cliente.' });
+    }
+    if (order.status === 'Cancelado') {
+      return res.status(409).json({ error: 'Pedido já está cancelado.' });
+    }
+    if (!['Pendente', 'Pago'].includes(order.status)) {
+      return res.status(400).json({
+        error: `Pedidos com status "${order.status}" não podem ser cancelados pelo cliente.`,
+      });
+    }
+
+    const reason =
+      sanitizeText(req.body?.reason || '') || 'Cancelado pelo cliente antes do envio.';
+
+    const items = await repo.findWhere('order_items', { orderId: order.id });
+    for (const item of items) {
+      await repo.adjustNumericColumn('products', item.productId, 'stock', item.quantity);
+    }
+
+    const [updated] = await repo.updateWhere(
+      'orders',
+      { id },
+      {
+        status: 'Cancelado',
+        cancellationReason: reason,
+      }
+    );
+
+    await logAudit(req.user, 'CUSTOMER_CANCEL_ORDER', 'orders', `Pedido ${order.orderNumber} cancelado pelo cliente.`);
+    return res.json({ order: updated });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao cancelar pedido.' });
+  }
+});
+
+router.delete('/orders/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de pedido inválido.' });
+
+    const reason = sanitizeText(req.body?.reason || req.query?.reason || '');
+    if (!reason || reason.length < 5) {
+      return res.status(400).json({
+        error: 'Informe uma justificativa de pelo menos 5 caracteres (reason) para cancelar o pedido.',
+      });
+    }
+
+    const order = await repo.findOneWhere('orders', { id });
+    if (!order) return res.status(404).json({ error: 'Pedido não encontrado.' });
+    if (order.customerId !== req.user!.id) {
+      return res.status(403).json({ error: 'Acesso negado: você não pode cancelar o pedido de outro cliente.' });
+    }
+    if (order.status === 'Cancelado') {
+      return res.status(409).json({ error: 'Pedido já está cancelado.' });
+    }
     if (!['Pendente', 'Pago'].includes(order.status)) {
       return res.status(400).json({
         error: `Pedidos com status "${order.status}" não podem ser cancelados pelo cliente.`,
@@ -455,12 +560,12 @@ router.post('/orders/:id/cancel', requireAuth, async (req: AuthRequest, res) => 
       { id },
       {
         status: 'Cancelado',
-        cancellationReason: 'Cancelado pelo cliente antes do envio.',
+        cancellationReason: reason,
       }
     );
 
-    await logAudit(req.user, 'CUSTOMER_CANCEL_ORDER', 'orders', `Pedido ${order.orderNumber} cancelado pelo cliente.`);
-    return res.json({ order: updated });
+    await logAudit(req.user, 'CUSTOMER_CANCEL_ORDER', 'orders', `Pedido ${order.orderNumber} cancelado pelo cliente: ${reason}`);
+    return res.json({ message: 'Pedido cancelado com sucesso.', order: updated });
   } catch (err) {
     return res.status(500).json({ error: 'Erro ao cancelar pedido.' });
   }
@@ -468,15 +573,19 @@ router.post('/orders/:id/cancel', requireAuth, async (req: AuthRequest, res) => 
 
 router.post('/orders/:id/return', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de pedido inválido.' });
     const reason = sanitizeText(req.body?.reason || '');
     if (!reason || reason.length < 5) {
       return res.status(400).json({ error: 'Informe o motivo da troca/devolução (mínimo 5 caracteres).' });
     }
 
-    const order = await repo.findOneWhere('orders', { id, customerId: req.user!.id });
+    const order = await repo.findOneWhere('orders', { id });
 
     if (!order) return res.status(404).json({ error: 'Pedido não encontrado.' });
+    if (order.customerId !== req.user!.id) {
+      return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outro cliente.' });
+    }
     if (order.status !== 'Entregue') {
       return res.status(400).json({ error: 'Apenas pedidos já entregues podem solicitar troca ou devolução.' });
     }
@@ -714,7 +823,13 @@ router.post('/addresses', requireAuth, async (req: AuthRequest, res) => {
 
 router.delete('/addresses/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de endereço inválido.' });
+    const existing = await repo.findOneWhere('addresses', { id });
+    if (!existing) return res.status(404).json({ error: 'Endereço não encontrado.' });
+    if (existing.userId !== req.user!.id) {
+      return res.status(403).json({ error: 'Acesso negado: este endereço pertence a outro cliente.' });
+    }
     await repo.deleteWhere('addresses', { id, userId: req.user!.id });
     return res.json({ message: 'Endereço removido.' });
   } catch (err) {

@@ -16,6 +16,41 @@ const PORT = Number(process.env.PORT || 3000);
 app.use(express.json({ limit: '12mb' }));
 app.use(express.urlencoded({ extended: true }));
 
+// CORS configuration allowing GET, POST, PUT, PATCH, DELETE, OPTIONS safely across localhost & Vercel
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const parsed = new URL(origin);
+      const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0];
+      const isAllowedOrigin =
+        parsed.hostname === hostHeader ||
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname.endsWith('.vercel.app') ||
+        parsed.hostname.endsWith('.run.app');
+      if (isAllowedOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Vary', 'Origin');
+      }
+    } catch {
+      // ignore invalid Origin header
+    }
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-Requested-With, Accept'
+  );
+  res.setHeader('Access-Control-Max-Age', '86400');
+
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  return next();
+});
+
 // Always serve generated product images and local upload fallback cleanly in both dev and production
 app.use(
   '/src/assets/images',
@@ -55,6 +90,9 @@ async function ensureSeeded() {
 
 // Controlled lab delay middleware (0ms by default; configurable in /admin -> Laboratório)
 app.use('/api', async (req, _res, next) => {
+  if (req.path === '/docs/openapi.json' || req.path === '/docs' || req.path === '/docs/') {
+    return next();
+  }
   await ensureSeeded();
   if (req.path === '/config' || req.path.startsWith('/admin/lab-settings')) {
     return next();
@@ -72,7 +110,8 @@ app.use('/api', async (req, _res, next) => {
 });
 
 // Swagger / OpenAPI docs for Postman & API QA (Vercel-safe self-hosted UI)
-app.get('/api-docs.json', (_req, res) => {
+app.get(['/api-docs.json', '/api/docs/openapi.json'], (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, max-age=0');
   res.json(openApiSpec);
 });
 
@@ -81,7 +120,7 @@ const swaggerHtml = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Nova Aurora Store · API Swagger QA</title>
+  <title>Nova Aurora Store · API QA</title>
   <link rel="icon" type="image/png" href="/swagger-ui/favicon-32x32.png" sizes="32x32" />
   <link rel="icon" type="image/png" href="/swagger-ui/favicon-16x16.png" sizes="16x16" />
   <link rel="stylesheet" href="/swagger-ui/swagger-ui.css" />
@@ -100,13 +139,20 @@ const swaggerHtml = `<!DOCTYPE html>
     window.addEventListener('load', function () {
       if (typeof SwaggerUIBundle !== 'function') {
         document.getElementById('swagger-ui').innerHTML =
-          '<div class="swagger-fallback-error"><strong>Não foi possível carregar os scripts do Swagger UI.</strong><p>Acesse diretamente a especificação OpenAPI em <a href="/api-docs.json">/api-docs.json</a>.</p></div>';
+          '<div class="swagger-fallback-error"><strong>Não foi possível carregar os scripts do Swagger UI.</strong><p>Acesse diretamente a especificação OpenAPI em <a href="/api/docs/openapi.json">/api/docs/openapi.json</a>.</p></div>';
         return;
       }
       window.ui = SwaggerUIBundle({
-        spec: ${JSON.stringify(openApiSpec).replace(/</g, '\\u003c')},
+        url: '/api/docs/openapi.json',
         dom_id: '#swagger-ui',
         deepLinking: true,
+        supportedSubmitMethods: ['get', 'post', 'put', 'patch', 'delete'],
+        persistAuthorization: true,
+        tryItOutEnabled: true,
+        displayRequestDuration: true,
+        docExpansion: 'list',
+        defaultModelsExpandDepth: 1,
+        filter: true,
         presets: [
           SwaggerUIBundle.presets.apis,
           SwaggerUIStandalonePreset
@@ -121,7 +167,8 @@ const swaggerHtml = `<!DOCTYPE html>
 </body>
 </html>`;
 
-app.get(['/api-docs', '/api-docs/'], (_req, res) => {
+app.get(['/api-docs', '/api-docs/', '/api/docs', '/api/docs/'], (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, max-age=0');
   res.status(200).type('text/html; charset=utf-8').send(swaggerHtml);
 });
 

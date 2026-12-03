@@ -102,6 +102,24 @@ const ALLOWED_MIMES = new Set([
   'image/jpg',
 ]);
 
+function parsePositiveId(raw: unknown): number | null {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function isValidYMD(val: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(val);
+}
+
+function slugifyCategory(name: string): string {
+  return name
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
 // --- DASHBOARD ---
 router.get('/dashboard', async (req: AuthRequest, res) => {
   try {
@@ -197,6 +215,20 @@ router.get('/users', async (_req, res) => {
     return res.json({ users: visible.map(toSafeUser) });
   } catch (err) {
     return res.status(500).json({ error: 'Erro ao listar usuários.' });
+  }
+});
+
+router.get('/users/:id', async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de usuário inválido.' });
+    const target = await repo.findOneWhere('users', { id });
+    if (!target || isSuperAdminRecord(target)) {
+      return res.status(404).json({ error: 'Usuário não encontrado.' });
+    }
+    return res.json({ user: toSafeUser(target) });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao buscar usuário.' });
   }
 });
 
@@ -359,6 +391,20 @@ router.get('/customers', async (req, res) => {
   }
 });
 
+router.get('/customers/:id', async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de cliente inválido.' });
+    const target = await repo.findOneWhere('users', { id });
+    if (!target || target.role !== 'cliente' || isSuperAdminRecord(target)) {
+      return res.status(404).json({ error: 'Cliente não encontrado.' });
+    }
+    return res.json({ customer: toSafeUser(target) });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao consultar cliente.' });
+  }
+});
+
 router.post('/customers', async (req: AuthRequest, res) => {
   try {
     const name = sanitizeText(req.body?.name);
@@ -376,11 +422,17 @@ router.post('/customers', async (req: AuthRequest, res) => {
     if (!name || !email || !cpfRaw) {
       return res.status(400).json({ error: 'Nome, e-mail e CPF são obrigatórios.' });
     }
+    if (name.length < 3) {
+      return res.status(400).json({ error: 'O nome deve ter pelo menos 3 caracteres.' });
+    }
     if (!isValidEmail(email)) {
       return res.status(400).json({ error: 'E-mail inválido.' });
     }
     if (!isValidCPF(cpfRaw)) {
       return res.status(400).json({ error: 'CPF inválido.' });
+    }
+    if (!['ativo', 'inativo'].includes(status)) {
+      return res.status(400).json({ error: 'Status inválido. Use "ativo" ou "inativo".' });
     }
 
     const cpf = maskCPF(cpfRaw);
@@ -416,7 +468,14 @@ router.post('/customers', async (req: AuthRequest, res) => {
 
 router.put('/customers/:id', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de cliente inválido.' });
+
+    const target = await repo.findOneWhere('users', { id });
+    if (!target || target.role !== 'cliente' || isSuperAdminRecord(target)) {
+      return res.status(404).json({ error: 'Cliente não encontrado.' });
+    }
+
     const name = sanitizeText(req.body?.name);
     const email = String(req.body?.email || '').trim().toLowerCase();
     const cpfRaw = String(req.body?.cpf || '');
@@ -432,8 +491,14 @@ router.put('/customers/:id', async (req: AuthRequest, res) => {
     if (!name || !email || !cpfRaw) {
       return res.status(400).json({ error: 'Nome, e-mail e CPF são obrigatórios.' });
     }
+    if (name.length < 3) {
+      return res.status(400).json({ error: 'O nome deve ter pelo menos 3 caracteres.' });
+    }
     if (!isValidEmail(email)) return res.status(400).json({ error: 'E-mail inválido.' });
     if (!isValidCPF(cpfRaw)) return res.status(400).json({ error: 'CPF inválido.' });
+    if (!['ativo', 'inativo'].includes(status)) {
+      return res.status(400).json({ error: 'Status inválido. Use "ativo" ou "inativo".' });
+    }
 
     const cpf = maskCPF(cpfRaw);
     const allUsers = await repo.listAll('users');
@@ -459,19 +524,100 @@ router.put('/customers/:id', async (req: AuthRequest, res) => {
   }
 });
 
+router.patch('/customers/:id', async (req: AuthRequest, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de cliente inválido.' });
+
+    const target = await repo.findOneWhere('users', { id });
+    if (!target || target.role !== 'cliente' || isSuperAdminRecord(target)) {
+      return res.status(404).json({ error: 'Cliente não encontrado.' });
+    }
+
+    const body = req.body || {};
+    const updates: Record<string, any> = {};
+
+    if (body.name !== undefined) {
+      const name = sanitizeText(body.name);
+      if (!name || name.length < 3) {
+        return res.status(400).json({ error: 'O nome deve ter pelo menos 3 caracteres.' });
+      }
+      updates.name = name;
+    }
+
+    if (body.email !== undefined) {
+      const email = String(body.email || '').trim().toLowerCase();
+      if (!isValidEmail(email)) return res.status(400).json({ error: 'E-mail inválido.' });
+      const allUsers = await repo.listAll('users');
+      if (allUsers.some((u) => u.id !== id && u.email === email)) {
+        return res.status(409).json({ error: 'Este e-mail já está em uso por outro usuário.' });
+      }
+      updates.email = email;
+    }
+
+    if (body.cpf !== undefined) {
+      const cpfRaw = String(body.cpf || '');
+      if (!isValidCPF(cpfRaw)) return res.status(400).json({ error: 'CPF inválido.' });
+      const cpf = maskCPF(cpfRaw);
+      const allUsers = await repo.listAll('users');
+      if (allUsers.some((u) => u.id !== id && u.cpf === cpf)) {
+        return res.status(409).json({ error: 'Este CPF já está em uso por outro cliente.' });
+      }
+      updates.cpf = cpf;
+    }
+
+    if (body.status !== undefined) {
+      const status = String(body.status);
+      if (!['ativo', 'inativo'].includes(status)) {
+        return res.status(400).json({ error: 'Status inválido. Use "ativo" ou "inativo".' });
+      }
+      updates.status = status;
+    }
+
+    if (body.birthDate !== undefined) updates.birthDate = String(body.birthDate || '');
+    if (body.phone !== undefined) updates.phone = maskPhone(body.phone || '');
+    if (body.cep !== undefined) updates.cep = maskCEP(body.cep || '');
+    if (body.address !== undefined) updates.address = sanitizeText(body.address);
+    if (body.number !== undefined) updates.number = sanitizeText(body.number);
+    if (body.complement !== undefined) updates.complement = sanitizeText(body.complement);
+    if (body.neighborhood !== undefined) updates.neighborhood = sanitizeText(body.neighborhood);
+    if (body.city !== undefined) updates.city = sanitizeText(body.city);
+    if (body.state !== undefined) updates.state = sanitizeText(body.state).toUpperCase().slice(0, 2);
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ error: 'Informe ao menos um campo válido para atualização parcial.' });
+    }
+
+    const [updated] = await repo.updateWhere('users', { id }, updates);
+    if (!updated) return res.status(404).json({ error: 'Cliente não encontrado.' });
+
+    await logAudit(req.user, 'PATCH_CUSTOMER', 'customers', `Cliente #${id} atualizado parcialmente.`);
+    return res.json({ customer: toSafeUser(updated) });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao atualizar parcialmente o cliente.' });
+  }
+});
+
 router.delete('/customers/:id', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de cliente inválido.' });
+
+    const target = await repo.findOneWhere('users', { id });
+    if (!target || target.role !== 'cliente' || isSuperAdminRecord(target)) {
+      return res.status(404).json({ error: 'Cliente não encontrado.' });
+    }
+
     const linkedOrder = await repo.findOneWhere('orders', { customerId: id });
     if (linkedOrder) {
-      return res.status(400).json({ error: 'Cliente possui pedidos vinculados e não pode ser excluído.' });
+      return res.status(409).json({ error: 'Cliente possui pedidos vinculados e não pode ser excluído.' });
     }
     const [deleted] = await repo.deleteWhere('users', { id });
     if (!deleted) return res.status(404).json({ error: 'Cliente não encontrado.' });
     await logAudit(req.user, 'DELETE_CUSTOMER', 'customers', `Cliente ${deleted.name} excluído.`);
     return res.json({ message: 'Cliente excluído com sucesso.' });
   } catch (err) {
-    return res.status(400).json({ error: 'Cliente possui pedidos vinculados e não pode ser excluído.' });
+    return res.status(409).json({ error: 'Cliente possui pedidos vinculados e não pode ser excluído.' });
   }
 });
 
@@ -485,18 +631,28 @@ router.get('/categories', async (_req, res) => {
   }
 });
 
+router.get('/categories/:id', async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de categoria inválido.' });
+    const category = await repo.findOneWhere('categories', { id });
+    if (!category) return res.status(404).json({ error: 'Categoria não encontrada.' });
+    return res.json({ category });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao consultar categoria.' });
+  }
+});
+
 router.post('/categories', async (req: AuthRequest, res) => {
   try {
     const name = sanitizeText(req.body?.name);
     const description = sanitizeText(req.body?.description);
     const status = String(req.body?.status || 'ativo');
     if (!name) return res.status(400).json({ error: 'Nome da categoria é obrigatório.' });
-    const slug = name
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '');
+    if (!['ativo', 'inativo'].includes(status)) {
+      return res.status(400).json({ error: 'Status inválido. Use "ativo" ou "inativo".' });
+    }
+    const slug = slugifyCategory(name);
 
     const dup = await repo.findOneWhere('categories', { name });
     if (dup) return res.status(409).json({ error: 'Categoria já existe.' });
@@ -516,15 +672,27 @@ router.post('/categories', async (req: AuthRequest, res) => {
 
 router.put('/categories/:id', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de categoria inválido.' });
+
     const name = sanitizeText(req.body?.name);
     const description = sanitizeText(req.body?.description);
     const status = String(req.body?.status || 'ativo');
     if (!name) return res.status(400).json({ error: 'Nome da categoria é obrigatório.' });
+    if (!['ativo', 'inativo'].includes(status)) {
+      return res.status(400).json({ error: 'Status inválido. Use "ativo" ou "inativo".' });
+    }
+
+    const allCats = await repo.listAll('categories');
+    if (allCats.some((c) => c.id !== id && c.name.toLowerCase() === name.toLowerCase())) {
+      return res.status(409).json({ error: 'Já existe outra categoria com este nome.' });
+    }
+
+    const slug = slugifyCategory(name) || `cat-${id}`;
     const [updated] = await repo.updateWhere(
       'categories',
       { id },
-      { name, description, status }
+      { name, slug, description, status }
     );
     if (!updated) return res.status(404).json({ error: 'Categoria não encontrada.' });
     await logAudit(req.user, 'UPDATE_CATEGORY', 'categories', `Categoria #${id} atualizada.`);
@@ -534,18 +702,72 @@ router.put('/categories/:id', async (req: AuthRequest, res) => {
   }
 });
 
+router.patch('/categories/:id', async (req: AuthRequest, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de categoria inválido.' });
+
+    const existing = await repo.findOneWhere('categories', { id });
+    if (!existing) return res.status(404).json({ error: 'Categoria não encontrada.' });
+
+    const body = req.body || {};
+    const updates: Record<string, any> = {};
+
+    if (body.name !== undefined) {
+      const name = sanitizeText(body.name);
+      if (!name) return res.status(400).json({ error: 'Nome da categoria não pode ser vazio.' });
+      const allCats = await repo.listAll('categories');
+      if (allCats.some((c) => c.id !== id && c.name.toLowerCase() === name.toLowerCase())) {
+        return res.status(409).json({ error: 'Já existe outra categoria com este nome.' });
+      }
+      updates.name = name;
+      updates.slug = slugifyCategory(name) || `cat-${id}`;
+    }
+
+    if (body.description !== undefined) {
+      updates.description = sanitizeText(body.description);
+    }
+
+    if (body.status !== undefined) {
+      const status = String(body.status);
+      if (!['ativo', 'inativo'].includes(status)) {
+        return res.status(400).json({ error: 'Status inválido. Use "ativo" ou "inativo".' });
+      }
+      updates.status = status;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ error: 'Informe ao menos um campo válido para atualização parcial.' });
+    }
+
+    const [updated] = await repo.updateWhere('categories', { id }, updates);
+    if (!updated) return res.status(404).json({ error: 'Categoria não encontrada.' });
+
+    await logAudit(req.user, 'PATCH_CATEGORY', 'categories', `Categoria #${id} atualizada parcialmente.`);
+    return res.json({ category: updated });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao atualizar parcialmente a categoria.' });
+  }
+});
+
 router.delete('/categories/:id', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de categoria inválido.' });
+
+    const existing = await repo.findOneWhere('categories', { id });
+    if (!existing) return res.status(404).json({ error: 'Categoria não encontrada.' });
+
     const linkedProduct = await repo.findOneWhere('products', { categoryId: id });
     if (linkedProduct) {
-      return res.status(400).json({ error: 'Categoria possui produtos vinculados.' });
+      return res.status(409).json({ error: 'Categoria possui produtos vinculados.' });
     }
     const [deleted] = await repo.deleteWhere('categories', { id });
     if (!deleted) return res.status(404).json({ error: 'Categoria não encontrada.' });
-    return res.json({ message: 'Categoria excluída.' });
+    await logAudit(req.user, 'DELETE_CATEGORY', 'categories', `Categoria ${deleted.name} excluída.`);
+    return res.json({ message: 'Categoria excluída com sucesso.' });
   } catch (err) {
-    return res.status(400).json({ error: 'Categoria possui produtos vinculados.' });
+    return res.status(409).json({ error: 'Categoria possui produtos vinculados.' });
   }
 });
 
@@ -653,6 +875,29 @@ router.get('/products', async (req, res) => {
   }
 });
 
+router.get('/products/:id', async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de produto inválido.' });
+
+    const prod = await repo.findOneWhere('products', { id });
+    if (!prod) return res.status(404).json({ error: 'Produto não encontrado.' });
+
+    const cat = prod.categoryId
+      ? await repo.findOneWhere('categories', { id: prod.categoryId })
+      : null;
+
+    return res.json({
+      product: {
+        ...prod,
+        categoryName: cat?.name || 'Sem categoria',
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao consultar produto.' });
+  }
+});
+
 router.post('/products', async (req: AuthRequest, res) => {
   try {
     const code = sanitizeText(req.body?.code).toUpperCase();
@@ -684,6 +929,21 @@ router.post('/products', async (req: AuthRequest, res) => {
     if (Number.isNaN(stock) || stock < 0) {
       return res.status(400).json({ error: 'O estoque não pode ser negativo.' });
     }
+    if (Number.isNaN(minStock) || minStock < 0) {
+      return res.status(400).json({ error: 'O estoque mínimo não pode ser negativo.' });
+    }
+    if (!['ativo', 'inativo'].includes(status)) {
+      return res.status(400).json({ error: 'Status inválido. Use "ativo" ou "inativo".' });
+    }
+    if (categoryId !== null) {
+      if (!Number.isInteger(categoryId) || categoryId <= 0) {
+        return res.status(400).json({ error: 'ID de categoria inválido.' });
+      }
+      const catExists = await repo.findOneWhere('categories', { id: categoryId });
+      if (!catExists) {
+        return res.status(400).json({ error: 'Categoria informada não encontrada.' });
+      }
+    }
 
     const dup = await repo.findOneWhere('products', { code });
     if (dup) {
@@ -712,20 +972,26 @@ router.post('/products', async (req: AuthRequest, res) => {
 
 router.put('/products/:id', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de produto inválido.' });
+
+    const existing = await repo.findOneWhere('products', { id });
+    if (!existing) return res.status(404).json({ error: 'Produto não encontrado.' });
+
     const code = sanitizeText(req.body?.code).toUpperCase();
     const name = sanitizeText(req.body?.name);
     const description = sanitizeText(req.body?.description);
     const categoryId = req.body?.categoryId ? Number(req.body.categoryId) : null;
     const supplier = sanitizeText(req.body?.supplier);
+    const hasPrice = req.body?.priceCents !== undefined && req.body?.priceCents !== null;
+    const hasStock = req.body?.stock !== undefined && req.body?.stock !== null;
     const priceCents = Number(req.body?.priceCents);
-    const stock = Number(req.body?.stock ?? 0);
+    const stock = Number(req.body?.stock);
     const minStock = Number(req.body?.minStock ?? 5);
-    const hasImageUrlField = Object.prototype.hasOwnProperty.call(req.body || {}, 'imageUrl');
     const rawImageUrl = req.body?.imageUrl === null || req.body?.imageUrl === undefined
       ? ''
       : String(req.body.imageUrl).trim();
-    const status = String(req.body?.status || 'ativo');
+    const status = String(req.body?.status || '');
 
     if (rawImageUrl.startsWith('data:image/')) {
       return res.status(400).json({
@@ -733,8 +999,13 @@ router.put('/products/:id', async (req: AuthRequest, res) => {
       });
     }
 
-    if (!code || !name || !description || !supplier) {
-      return res.status(400).json({ error: 'Campos obrigatórios não preenchidos.' });
+    if (!code || !name || !description || !supplier || !hasPrice || !hasStock || !status) {
+      return res.status(400).json({
+        error: 'PUT substitui o recurso completo: informe code, name, description, supplier, priceCents, stock e status.',
+      });
+    }
+    if (!['ativo', 'inativo'].includes(status)) {
+      return res.status(400).json({ error: 'Status inválido. Use "ativo" ou "inativo".' });
     }
     if (Number.isNaN(priceCents) || priceCents <= 0) {
       return res.status(400).json({ error: 'O preço não pode ser negativo ou zero.' });
@@ -742,15 +1013,23 @@ router.put('/products/:id', async (req: AuthRequest, res) => {
     if (Number.isNaN(stock) || stock < 0) {
       return res.status(400).json({ error: 'O estoque não pode ser negativo.' });
     }
+    if (Number.isNaN(minStock) || minStock < 0) {
+      return res.status(400).json({ error: 'O estoque mínimo não pode ser negativo.' });
+    }
+    if (categoryId !== null) {
+      if (!Number.isInteger(categoryId) || categoryId <= 0) {
+        return res.status(400).json({ error: 'ID de categoria inválido.' });
+      }
+      const catExists = await repo.findOneWhere('categories', { id: categoryId });
+      if (!catExists) {
+        return res.status(400).json({ error: 'Categoria informada não encontrada.' });
+      }
+    }
 
     const all = await repo.listAll('products');
     if (all.some((p) => p.id !== id && p.code === code)) {
       return res.status(409).json({ error: `Código ${code} já utilizado por outro produto.` });
     }
-
-    const imageUpdate = hasImageUrlField
-      ? { imageUrl: rawImageUrl ? sanitizeText(rawImageUrl) : null }
-      : {};
 
     const [updated] = await repo.updateWhere(
       'products',
@@ -764,7 +1043,7 @@ router.put('/products/:id', async (req: AuthRequest, res) => {
         priceCents: Math.round(priceCents),
         stock: Math.round(stock),
         minStock: Math.round(minStock),
-        ...imageUpdate,
+        imageUrl: rawImageUrl ? sanitizeText(rawImageUrl) : null,
         status,
       }
     );
@@ -778,19 +1057,124 @@ router.put('/products/:id', async (req: AuthRequest, res) => {
   }
 });
 
+router.patch('/products/:id', async (req: AuthRequest, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de produto inválido.' });
+
+    const existing = await repo.findOneWhere('products', { id });
+    if (!existing) return res.status(404).json({ error: 'Produto não encontrado.' });
+
+    const body = req.body || {};
+    const updates: Record<string, any> = {};
+
+    if (body.code !== undefined) {
+      const code = sanitizeText(body.code).toUpperCase();
+      if (!code) return res.status(400).json({ error: 'Código do produto não pode ser vazio.' });
+      const all = await repo.listAll('products');
+      if (all.some((p) => p.id !== id && p.code === code)) {
+        return res.status(409).json({ error: `Código ${code} já utilizado por outro produto.` });
+      }
+      updates.code = code;
+    }
+    if (body.name !== undefined) {
+      const name = sanitizeText(body.name);
+      if (!name) return res.status(400).json({ error: 'Nome do produto não pode ser vazio.' });
+      updates.name = name;
+    }
+    if (body.description !== undefined) {
+      const description = sanitizeText(body.description);
+      if (!description) return res.status(400).json({ error: 'Descrição não pode ser vazia.' });
+      updates.description = description;
+    }
+    if (body.supplier !== undefined) {
+      const supplier = sanitizeText(body.supplier);
+      if (!supplier) return res.status(400).json({ error: 'Fornecedor não pode ser vazio.' });
+      updates.supplier = supplier;
+    }
+    if (body.categoryId !== undefined) {
+      if (body.categoryId === null || body.categoryId === '') {
+        updates.categoryId = null;
+      } else {
+        const categoryId = Number(body.categoryId);
+        if (!Number.isInteger(categoryId) || categoryId <= 0) {
+          return res.status(400).json({ error: 'ID de categoria inválido.' });
+        }
+        const catExists = await repo.findOneWhere('categories', { id: categoryId });
+        if (!catExists) return res.status(400).json({ error: 'Categoria informada não encontrada.' });
+        updates.categoryId = categoryId;
+      }
+    }
+    if (body.priceCents !== undefined) {
+      const priceCents = Number(body.priceCents);
+      if (Number.isNaN(priceCents) || priceCents <= 0) {
+        return res.status(400).json({ error: 'O preço não pode ser negativo ou zero.' });
+      }
+      updates.priceCents = Math.round(priceCents);
+    }
+    if (body.stock !== undefined) {
+      const stock = Number(body.stock);
+      if (Number.isNaN(stock) || stock < 0) {
+        return res.status(400).json({ error: 'O estoque não pode ser negativo.' });
+      }
+      updates.stock = Math.round(stock);
+    }
+    if (body.minStock !== undefined) {
+      const minStock = Number(body.minStock);
+      if (Number.isNaN(minStock) || minStock < 0) {
+        return res.status(400).json({ error: 'O estoque mínimo não pode ser negativo.' });
+      }
+      updates.minStock = Math.round(minStock);
+    }
+    if (body.imageUrl !== undefined) {
+      const rawImageUrl = body.imageUrl === null ? '' : String(body.imageUrl).trim();
+      if (rawImageUrl.startsWith('data:image/')) {
+        return res.status(400).json({
+          error: 'Imagens em base64 não são permitidas no banco. Faça o upload do arquivo da foto.',
+        });
+      }
+      updates.imageUrl = rawImageUrl ? sanitizeText(rawImageUrl) : null;
+    }
+    if (body.status !== undefined) {
+      const status = String(body.status);
+      if (!['ativo', 'inativo'].includes(status)) {
+        return res.status(400).json({ error: 'Status inválido. Use "ativo" ou "inativo".' });
+      }
+      updates.status = status;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ error: 'Informe ao menos um campo válido para alteração parcial.' });
+    }
+
+    const [updated] = await repo.updateWhere('products', { id }, updates);
+    if (!updated) return res.status(404).json({ error: 'Produto não encontrado.' });
+
+    await logAudit(req.user, 'PATCH_PRODUCT', 'products', `Produto ${updated.code} alterado parcialmente.`);
+    return res.json({ product: updated });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao alterar parcialmente o produto.' });
+  }
+});
+
 router.delete('/products/:id', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de produto inválido.' });
+
+    const existing = await repo.findOneWhere('products', { id });
+    if (!existing) return res.status(404).json({ error: 'Produto não encontrado.' });
+
     const linkedOrderItem = await repo.findOneWhere('order_items', { productId: id });
     if (linkedOrderItem) {
-      return res.status(400).json({ error: 'Produto possui pedidos vinculados. Inative-o em vez de excluir.' });
+      return res.status(409).json({ error: 'Produto possui pedidos vinculados. Inative-o em vez de excluir.' });
     }
     const [deleted] = await repo.deleteWhere('products', { id });
     if (!deleted) return res.status(404).json({ error: 'Produto não encontrado.' });
     await logAudit(req.user, 'DELETE_PRODUCT', 'products', `Produto ${deleted.code} removido.`);
     return res.json({ message: 'Produto excluído com sucesso.' });
   } catch (err) {
-    return res.status(400).json({ error: 'Produto possui pedidos vinculados. Inative-o em vez de excluir.' });
+    return res.status(409).json({ error: 'Produto possui pedidos vinculados. Inative-o em vez de excluir.' });
   }
 });
 
@@ -801,6 +1185,18 @@ router.get('/coupons', async (_req, res) => {
     return res.json({ coupons: rows });
   } catch (err) {
     return res.status(500).json({ error: 'Erro ao listar cupons.' });
+  }
+});
+
+router.get('/coupons/:id', async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de cupom inválido.' });
+    const coupon = await repo.findOneWhere('coupons', { id });
+    if (!coupon) return res.status(404).json({ error: 'Cupom não encontrado.' });
+    return res.json({ coupon });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao consultar cupom.' });
   }
 });
 
@@ -816,11 +1212,21 @@ router.post('/coupons', async (req: AuthRequest, res) => {
     if (!code || !expiresAtStr || Number.isNaN(value) || value <= 0) {
       return res.status(400).json({ error: 'Código, valor positivo e validade são obrigatórios.' });
     }
+    const expiresDate = new Date(expiresAtStr);
+    if (Number.isNaN(expiresDate.getTime())) {
+      return res.status(400).json({ error: 'Data de validade inválida.' });
+    }
     if (!['percentual', 'fixo'].includes(type)) {
-      return res.status(400).json({ error: 'Tipo de cupom inválido.' });
+      return res.status(400).json({ error: 'Tipo de cupom inválido. Use "percentual" ou "fixo".' });
     }
     if (type === 'percentual' && value > 100) {
       return res.status(400).json({ error: 'Cupom percentual não pode exceder 100%.' });
+    }
+    if (Number.isNaN(usageLimit) || usageLimit < 1) {
+      return res.status(400).json({ error: 'Limite de usos deve ser pelo menos 1.' });
+    }
+    if (!['ativo', 'inativo'].includes(status)) {
+      return res.status(400).json({ error: 'Status inválido. Use "ativo" ou "inativo".' });
     }
 
     const dup = await repo.findOneWhere('coupons', { code });
@@ -830,8 +1236,8 @@ router.post('/coupons', async (req: AuthRequest, res) => {
       code,
       type,
       value: Math.round(value),
-      expiresAt: new Date(expiresAtStr),
-      usageLimit: Math.max(1, Math.round(usageLimit)),
+      expiresAt: expiresDate,
+      usageLimit: Math.round(usageLimit),
       status,
     });
 
@@ -844,34 +1250,154 @@ router.post('/coupons', async (req: AuthRequest, res) => {
 
 router.put('/coupons/:id', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
-    const status = String(req.body?.status || 'ativo');
-    const usageLimit = Number(req.body?.usageLimit ?? 100);
-    const expiresAtStr = req.body?.expiresAt ? String(req.body.expiresAt) : null;
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de cupom inválido.' });
+
+    const existing = await repo.findOneWhere('coupons', { id });
+    if (!existing) return res.status(404).json({ error: 'Cupom não encontrado.' });
+
+    const code = sanitizeText(req.body?.code).toUpperCase();
+    const type = String(req.body?.type || '');
+    const value = Number(req.body?.value);
+    const expiresAtStr = String(req.body?.expiresAt || '');
+    const usageLimit = Number(req.body?.usageLimit);
+    const status = String(req.body?.status || '');
+
+    if (!code || !type || Number.isNaN(value) || value <= 0 || !expiresAtStr || Number.isNaN(usageLimit) || !status) {
+      return res.status(400).json({
+        error: 'PUT substitui o recurso completo: informe code, type, value, expiresAt, usageLimit e status.',
+      });
+    }
+    if (!['percentual', 'fixo'].includes(type)) {
+      return res.status(400).json({ error: 'Tipo de cupom inválido. Use "percentual" ou "fixo".' });
+    }
+    if (type === 'percentual' && value > 100) {
+      return res.status(400).json({ error: 'Cupom percentual não pode exceder 100%.' });
+    }
+    const expiresDate = new Date(expiresAtStr);
+    if (Number.isNaN(expiresDate.getTime())) {
+      return res.status(400).json({ error: 'Data de validade inválida.' });
+    }
+    if (usageLimit < 1) {
+      return res.status(400).json({ error: 'Limite de usos deve ser pelo menos 1.' });
+    }
+    if (!['ativo', 'inativo'].includes(status)) {
+      return res.status(400).json({ error: 'Status inválido. Use "ativo" ou "inativo".' });
+    }
+
+    const allCoupons = await repo.listAll('coupons');
+    if (allCoupons.some((c) => c.id !== id && c.code === code)) {
+      return res.status(409).json({ error: 'Já existe outro cupom com este código.' });
+    }
 
     const [updated] = await repo.updateWhere(
       'coupons',
       { id },
       {
+        code,
+        type,
+        value: Math.round(value),
+        expiresAt: expiresDate,
+        usageLimit: Math.round(usageLimit),
         status,
-        usageLimit: Math.max(1, Math.round(usageLimit)),
-        ...(expiresAtStr ? { expiresAt: new Date(expiresAtStr) } : {}),
       }
     );
 
     if (!updated) return res.status(404).json({ error: 'Cupom não encontrado.' });
+    await logAudit(req.user, 'UPDATE_COUPON', 'coupons', `Cupom ${code} substituído.`);
     return res.json({ coupon: updated });
   } catch (err) {
     return res.status(500).json({ error: 'Erro ao atualizar cupom.' });
   }
 });
 
+router.patch('/coupons/:id', async (req: AuthRequest, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de cupom inválido.' });
+
+    const existing = await repo.findOneWhere('coupons', { id });
+    if (!existing) return res.status(404).json({ error: 'Cupom não encontrado.' });
+
+    const body = req.body || {};
+    const updates: Record<string, any> = {};
+
+    if (body.code !== undefined) {
+      const code = sanitizeText(body.code).toUpperCase();
+      if (!code) return res.status(400).json({ error: 'Código do cupom não pode ser vazio.' });
+      const allCoupons = await repo.listAll('coupons');
+      if (allCoupons.some((c) => c.id !== id && c.code === code)) {
+        return res.status(409).json({ error: 'Já existe outro cupom com este código.' });
+      }
+      updates.code = code;
+    }
+
+    const effectiveType = body.type !== undefined ? String(body.type) : existing.type;
+    if (body.type !== undefined) {
+      if (!['percentual', 'fixo'].includes(effectiveType)) {
+        return res.status(400).json({ error: 'Tipo de cupom inválido. Use "percentual" ou "fixo".' });
+      }
+      updates.type = effectiveType;
+    }
+
+    const effectiveValue = body.value !== undefined ? Number(body.value) : existing.value;
+    if (body.value !== undefined || body.type !== undefined) {
+      if (Number.isNaN(effectiveValue) || effectiveValue <= 0) {
+        return res.status(400).json({ error: 'O valor do cupom deve ser positivo.' });
+      }
+      if (effectiveType === 'percentual' && effectiveValue > 100) {
+        return res.status(400).json({ error: 'Cupom percentual não pode exceder 100%.' });
+      }
+      if (body.value !== undefined) updates.value = Math.round(effectiveValue);
+    }
+
+    if (body.expiresAt !== undefined) {
+      const expiresDate = new Date(String(body.expiresAt));
+      if (Number.isNaN(expiresDate.getTime())) {
+        return res.status(400).json({ error: 'Data de validade inválida.' });
+      }
+      updates.expiresAt = expiresDate;
+    }
+
+    if (body.usageLimit !== undefined) {
+      const usageLimit = Number(body.usageLimit);
+      if (Number.isNaN(usageLimit) || usageLimit < 1) {
+        return res.status(400).json({ error: 'Limite de usos deve ser pelo menos 1.' });
+      }
+      updates.usageLimit = Math.round(usageLimit);
+    }
+
+    if (body.status !== undefined) {
+      const status = String(body.status);
+      if (!['ativo', 'inativo'].includes(status)) {
+        return res.status(400).json({ error: 'Status inválido. Use "ativo" ou "inativo".' });
+      }
+      updates.status = status;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ error: 'Informe ao menos um campo válido para alteração parcial.' });
+    }
+
+    const [updated] = await repo.updateWhere('coupons', { id }, updates);
+    if (!updated) return res.status(404).json({ error: 'Cupom não encontrado.' });
+
+    await logAudit(req.user, 'PATCH_COUPON', 'coupons', `Cupom ${updated.code} atualizado parcialmente.`);
+    return res.json({ coupon: updated });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao atualizar parcialmente o cupom.' });
+  }
+});
+
 router.delete('/coupons/:id', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de cupom inválido.' });
+
     const [deleted] = await repo.deleteWhere('coupons', { id });
     if (!deleted) return res.status(404).json({ error: 'Cupom não encontrado.' });
-    return res.json({ message: 'Cupom excluído.' });
+    await logAudit(req.user, 'DELETE_COUPON', 'coupons', `Cupom ${deleted.code} excluído.`);
+    return res.json({ message: 'Cupom excluído com sucesso.' });
   } catch (err) {
     return res.status(500).json({ error: 'Erro ao excluir cupom.' });
   }
@@ -909,9 +1435,143 @@ router.get('/orders', async (req, res) => {
   }
 });
 
+router.get('/orders/:id', async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de pedido inválido.' });
+
+    const order = await repo.findOneWhere('orders', { id });
+    if (!order) return res.status(404).json({ error: 'Pedido não encontrado.' });
+
+    const items = await repo.findWhere('order_items', { orderId: id });
+    return res.json({ order: { ...order, items } });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao detalhar pedido.' });
+  }
+});
+
+router.post('/orders', async (req: AuthRequest, res) => {
+  try {
+    const customerId = req.body?.customerId ? parsePositiveId(req.body.customerId) : null;
+    if (req.body?.customerId !== undefined && req.body?.customerId !== null && !customerId) {
+      return res.status(400).json({ error: 'ID do cliente inválido.' });
+    }
+
+    let customer: any = null;
+    if (customerId) {
+      customer = await repo.findOneWhere('users', { id: customerId });
+      if (!customer || isSuperAdminRecord(customer)) {
+        return res.status(404).json({ error: 'Cliente informado não encontrado.' });
+      }
+    }
+
+    const itemsInput = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (itemsInput.length === 0) {
+      return res.status(400).json({ error: 'Informe ao menos um item para criar o pedido.' });
+    }
+
+    const channel = String(req.body?.channel || 'online');
+    if (!['online', 'pdv'].includes(channel)) {
+      return res.status(400).json({ error: 'Canal inválido. Use "online" ou "pdv".' });
+    }
+
+    const paymentMethod = String(req.body?.paymentMethod || 'PIX');
+    if (!['PIX', 'Cartão de Crédito', 'Boleto', 'Dinheiro'].includes(paymentMethod)) {
+      return res.status(400).json({ error: 'Forma de pagamento inválida.' });
+    }
+
+    const shippingCents = Number(req.body?.shippingCents ?? 0);
+    const discountCents = Number(req.body?.discountCents ?? 0);
+    if (Number.isNaN(shippingCents) || shippingCents < 0 || Number.isNaN(discountCents) || discountCents < 0) {
+      return res.status(400).json({ error: 'Frete e desconto não podem ser negativos.' });
+    }
+
+    let subtotalCents = 0;
+    const resolved: Array<{ product: any; quantity: number; lineTotal: number }> = [];
+
+    for (const item of itemsInput) {
+      const productId = parsePositiveId(item?.productId);
+      const quantity = Number(item?.quantity);
+      if (!productId || !Number.isInteger(quantity) || quantity <= 0) {
+        return res.status(400).json({ error: 'Cada item deve informar productId válido e quantity positiva.' });
+      }
+      const prod = await repo.findOneWhere('products', { id: productId });
+      if (!prod) {
+        return res.status(404).json({ error: `Produto #${productId} não encontrado.` });
+      }
+      if (prod.status !== 'ativo') {
+        return res.status(422).json({ error: `Produto "${prod.name}" está inativo.` });
+      }
+      if (prod.stock < quantity) {
+        return res.status(422).json({
+          error: `Estoque insuficiente para "${prod.name}". Disponível: ${prod.stock}.`,
+        });
+      }
+      const lineTotal = prod.priceCents * quantity;
+      subtotalCents += lineTotal;
+      resolved.push({ product: prod, quantity, lineTotal });
+    }
+
+    for (const r of resolved) {
+      await repo.adjustNumericColumn('products', r.product.id, 'stock', -r.quantity);
+    }
+
+    const totalCents = Math.max(0, subtotalCents - Math.round(discountCents) + Math.round(shippingCents));
+    const initialStatus = paymentMethod === 'Boleto' ? 'Pendente' : 'Pago';
+    const orderNumber = `NA-ADM-${Date.now().toString().slice(-6)}`;
+
+    const createdOrder = await repo.insertRow('orders', {
+      orderNumber,
+      channel,
+      customerId: customer?.id ?? null,
+      operatorId: req.user!.id,
+      customerName: customer?.name || sanitizeText(req.body?.customerName) || 'Cliente Administrativo',
+      customerCpf: customer?.cpf || null,
+      status: initialStatus,
+      subtotalCents,
+      discountCents: Math.round(discountCents),
+      shippingCents: Math.round(shippingCents),
+      totalCents,
+      paymentMethod,
+      shippingAddress: req.body?.shippingAddress ? JSON.stringify(req.body.shippingAddress) : null,
+    });
+
+    const createdItems = await repo.insertMany(
+      'order_items',
+      resolved.map((r) => ({
+        orderId: createdOrder.id,
+        productId: r.product.id,
+        productCode: r.product.code,
+        productName: r.product.name,
+        quantity: r.quantity,
+        unitPriceCents: r.product.priceCents,
+        totalCents: r.lineTotal,
+      }))
+    );
+
+    const todayStr = getLocalDateYMD(new Date());
+    await repo.insertRow('financial_entries', {
+      type: 'receber',
+      description: `Pedido ${orderNumber} — ${paymentMethod}`,
+      amountCents: totalCents,
+      dueDate: todayStr,
+      paidDate: initialStatus === 'Pago' ? todayStr : null,
+      status: initialStatus === 'Pago' ? 'Pago' : 'Pendente',
+      orderId: createdOrder.id,
+    });
+
+    await logAudit(req.user, 'ADMIN_CREATE_ORDER', 'orders', `Pedido ${orderNumber} criado via API.`);
+    return res.status(201).json({ order: { ...createdOrder, items: createdItems } });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao criar pedido.' });
+  }
+});
+
 router.patch('/orders/:id/status', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de pedido inválido.' });
+
     const newStatus = String(req.body?.status || '');
     const reason = sanitizeText(req.body?.reason || '');
     const adminPassword = String(req.body?.adminPassword || '');
@@ -924,7 +1584,7 @@ router.patch('/orders/:id/status', async (req: AuthRequest, res) => {
     if (!order) return res.status(404).json({ error: 'Pedido não encontrado.' });
 
     if (order.status === 'Cancelado') {
-      return res.status(400).json({ error: 'Pedido já está cancelado.' });
+      return res.status(409).json({ error: 'Pedido já está cancelado.' });
     }
 
     // Cancelling a completed/paid/shipped/delivered order requires admin password + justification
@@ -958,7 +1618,10 @@ router.patch('/orders/:id/status', async (req: AuthRequest, res) => {
         status: newStatus,
         ...(newStatus === 'Entregue' ? { deliveredAt: new Date() } : {}),
         ...(newStatus === 'Cancelado'
-          ? { cancellationReason: reason, authorizedBy: req.user?.email }
+          ? {
+              cancellationReason: reason,
+              authorizedBy: isSuperAdminRecord(req.user) ? 'Super Admin' : req.user?.email,
+            }
           : {}),
       }
     );
@@ -973,6 +1636,61 @@ router.patch('/orders/:id/status', async (req: AuthRequest, res) => {
     return res.json({ order: updated });
   } catch (err) {
     return res.status(500).json({ error: 'Erro ao atualizar status do pedido.' });
+  }
+});
+
+router.delete('/orders/:id', async (req: AuthRequest, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de pedido inválido.' });
+
+    const reason = sanitizeText(req.body?.reason || req.query?.reason || '');
+    const adminPassword = String(req.body?.adminPassword || '');
+
+    if (!reason || reason.length < 5) {
+      return res.status(400).json({
+        error: 'Informe uma justificativa de pelo menos 5 caracteres (reason) para cancelar o pedido.',
+      });
+    }
+
+    const order = await repo.findOneWhere('orders', { id });
+    if (!order) return res.status(404).json({ error: 'Pedido não encontrado.' });
+    if (order.status === 'Cancelado') {
+      return res.status(409).json({ error: 'Pedido já está cancelado.' });
+    }
+
+    if (['Pago', 'Enviado', 'Entregue'].includes(order.status)) {
+      const adminRecord = await repo.findOneWhere('users', { id: req.user!.id });
+      const ok =
+        adminRecord?.passwordHash &&
+        (await bcrypt.compare(adminPassword, adminRecord.passwordHash));
+      if (!ok) {
+        return res.status(403).json({
+          error: 'Autorização negada: informe adminPassword para cancelar um pedido pago/enviado/entregue.',
+        });
+      }
+    }
+
+    const items = await repo.findWhere('order_items', { orderId: order.id });
+    for (const item of items) {
+      await repo.adjustNumericColumn('products', item.productId, 'stock', item.quantity);
+    }
+
+    const authorizerLabel = isSuperAdminRecord(req.user) ? 'Super Admin' : req.user?.email;
+    const [updated] = await repo.updateWhere(
+      'orders',
+      { id },
+      {
+        status: 'Cancelado',
+        cancellationReason: reason,
+        authorizedBy: authorizerLabel,
+      }
+    );
+
+    await logAudit(req.user, 'CANCEL_ORDER', 'orders', `Pedido ${order.orderNumber} cancelado: ${reason}`);
+    return res.json({ message: 'Pedido cancelado com sucesso.', order: updated });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao cancelar pedido.' });
   }
 });
 
@@ -1010,6 +1728,26 @@ router.get('/financial', async (req, res) => {
   }
 });
 
+router.get('/financial/:id', async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID financeiro inválido.' });
+
+    const entry = await repo.findOneWhere('financial_entries', { id });
+    if (!entry) return res.status(404).json({ error: 'Lançamento financeiro não encontrado.' });
+
+    const todayStr = getLocalDateYMD(new Date());
+    if (entry.status === 'Pendente' && entry.dueDate < todayStr) {
+      await repo.updateWhere('financial_entries', { id }, { status: 'Atrasado' });
+      entry.status = 'Atrasado';
+    }
+
+    return res.json({ entry });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao consultar lançamento financeiro.' });
+  }
+});
+
 router.post('/financial', async (req: AuthRequest, res) => {
   try {
     const type = String(req.body?.type || '');
@@ -1017,8 +1755,10 @@ router.post('/financial', async (req: AuthRequest, res) => {
     const amountCents = Number(req.body?.amountCents);
     const dueDate = String(req.body?.dueDate || '');
 
-    if (!['pagar', 'receber'].includes(type) || !description || !dueDate || Number.isNaN(amountCents) || amountCents <= 0) {
-      return res.status(400).json({ error: 'Tipo, descrição, valor positivo e vencimento são obrigatórios.' });
+    if (!['pagar', 'receber'].includes(type) || !description || !isValidYMD(dueDate) || Number.isNaN(amountCents) || amountCents <= 0) {
+      return res.status(400).json({
+        error: 'Tipo ("pagar" ou "receber"), descrição, valor positivo (amountCents) e vencimento (YYYY-MM-DD) são obrigatórios.',
+      });
     }
 
     const todayStr = getLocalDateYMD(new Date());
@@ -1039,14 +1779,154 @@ router.post('/financial', async (req: AuthRequest, res) => {
   }
 });
 
+router.put('/financial/:id', async (req: AuthRequest, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID financeiro inválido.' });
+
+    const existing = await repo.findOneWhere('financial_entries', { id });
+    if (!existing) return res.status(404).json({ error: 'Lançamento financeiro não encontrado.' });
+
+    const type = String(req.body?.type || '');
+    const description = sanitizeText(req.body?.description);
+    const amountCents = Number(req.body?.amountCents);
+    const dueDate = String(req.body?.dueDate || '');
+    const status = String(req.body?.status || '');
+    const rawPaidDate = req.body?.paidDate ? String(req.body.paidDate) : null;
+
+    if (
+      !['pagar', 'receber'].includes(type) ||
+      !description ||
+      Number.isNaN(amountCents) ||
+      amountCents <= 0 ||
+      !isValidYMD(dueDate) ||
+      !['Pendente', 'Pago', 'Atrasado'].includes(status)
+    ) {
+      return res.status(400).json({
+        error: 'PUT substitui o recurso completo: informe type, description, amountCents (> 0), dueDate (YYYY-MM-DD) e status.',
+      });
+    }
+
+    if (rawPaidDate && !isValidYMD(rawPaidDate)) {
+      return res.status(400).json({ error: 'paidDate deve estar no formato YYYY-MM-DD.' });
+    }
+
+    const paidDate = status === 'Pago' ? rawPaidDate || getLocalDateYMD(new Date()) : null;
+    const [updated] = await repo.updateWhere(
+      'financial_entries',
+      { id },
+      {
+        type,
+        description,
+        amountCents: Math.round(amountCents),
+        dueDate,
+        paidDate,
+        status,
+      }
+    );
+
+    if (!updated) return res.status(404).json({ error: 'Lançamento financeiro não encontrado.' });
+    await logAudit(req.user, 'UPDATE_FINANCIAL', 'financial', `Conta #${id} substituída.`);
+    return res.json({ entry: updated });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao atualizar lançamento financeiro.' });
+  }
+});
+
+router.patch('/financial/:id', async (req: AuthRequest, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID financeiro inválido.' });
+
+    const existing = await repo.findOneWhere('financial_entries', { id });
+    if (!existing) return res.status(404).json({ error: 'Lançamento financeiro não encontrado.' });
+
+    const body = req.body || {};
+    const updates: Record<string, any> = {};
+
+    if (body.type !== undefined) {
+      const type = String(body.type);
+      if (!['pagar', 'receber'].includes(type)) {
+        return res.status(400).json({ error: 'Tipo inválido. Use "pagar" ou "receber".' });
+      }
+      updates.type = type;
+    }
+
+    if (body.description !== undefined) {
+      const description = sanitizeText(body.description);
+      if (!description) return res.status(400).json({ error: 'Descrição não pode ser vazia.' });
+      updates.description = description;
+    }
+
+    if (body.amountCents !== undefined) {
+      const amountCents = Number(body.amountCents);
+      if (Number.isNaN(amountCents) || amountCents <= 0) {
+        return res.status(400).json({ error: 'O valor (amountCents) deve ser positivo.' });
+      }
+      updates.amountCents = Math.round(amountCents);
+    }
+
+    if (body.dueDate !== undefined) {
+      const dueDate = String(body.dueDate);
+      if (!isValidYMD(dueDate)) {
+        return res.status(400).json({ error: 'dueDate deve estar no formato YYYY-MM-DD.' });
+      }
+      updates.dueDate = dueDate;
+    }
+
+    if (body.status !== undefined) {
+      const status = String(body.status);
+      if (!['Pendente', 'Pago', 'Atrasado'].includes(status)) {
+        return res.status(400).json({ error: 'Status inválido. Use Pendente, Pago ou Atrasado.' });
+      }
+      if (status === 'Pago' && existing.status === 'Pago') {
+        return res.status(409).json({
+          error: 'Pagamento duplicado bloqueado: esta conta já foi quitada.',
+        });
+      }
+      updates.status = status;
+      if (status === 'Pago' && body.paidDate === undefined) {
+        updates.paidDate = getLocalDateYMD(new Date());
+      } else if (status !== 'Pago' && body.paidDate === undefined) {
+        updates.paidDate = null;
+      }
+    }
+
+    if (body.paidDate !== undefined) {
+      if (body.paidDate === null || body.paidDate === '') {
+        updates.paidDate = null;
+      } else {
+        const paidDate = String(body.paidDate);
+        if (!isValidYMD(paidDate)) {
+          return res.status(400).json({ error: 'paidDate deve estar no formato YYYY-MM-DD.' });
+        }
+        updates.paidDate = paidDate;
+      }
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ error: 'Informe ao menos um campo válido para alteração parcial.' });
+    }
+
+    const [updated] = await repo.updateWhere('financial_entries', { id }, updates);
+    if (!updated) return res.status(404).json({ error: 'Lançamento financeiro não encontrado.' });
+
+    await logAudit(req.user, 'PATCH_FINANCIAL', 'financial', `Conta #${id} atualizada parcialmente.`);
+    return res.json({ entry: updated });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao atualizar parcialmente o lançamento.' });
+  }
+});
+
 router.post('/financial/:id/pay', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID financeiro inválido.' });
     const entry = await repo.findOneWhere('financial_entries', { id });
 
     if (!entry) return res.status(404).json({ error: 'Lançamento não encontrado.' });
     if (entry.status === 'Pago') {
-      return res.status(400).json({ error: 'Pagamento duplicado bloqueado: esta conta já foi quitada.' });
+      return res.status(409).json({ error: 'Pagamento duplicado bloqueado: esta conta já foi quitada.' });
     }
 
     const paidDate = getLocalDateYMD(new Date());
@@ -1065,10 +1945,12 @@ router.post('/financial/:id/pay', async (req: AuthRequest, res) => {
 
 router.delete('/financial/:id', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID financeiro inválido.' });
     const [deleted] = await repo.deleteWhere('financial_entries', { id });
     if (!deleted) return res.status(404).json({ error: 'Lançamento não encontrado.' });
-    return res.json({ message: 'Lançamento removido.' });
+    await logAudit(req.user, 'DELETE_FINANCIAL', 'financial', `Lançamento #${id} excluído.`);
+    return res.json({ message: 'Lançamento removido com sucesso.' });
   } catch (err) {
     return res.status(500).json({ error: 'Erro ao excluir lançamento.' });
   }
@@ -1085,6 +1967,19 @@ router.get('/attachments', async (_req, res) => {
     return res.json({ attachments: rows });
   } catch (err) {
     return res.status(500).json({ error: 'Erro ao listar anexos.' });
+  }
+});
+
+router.get('/attachments/:id', async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de anexo inválido.' });
+    const file = await repo.findOneWhere('attachments', { id });
+    if (!file) return res.status(404).json({ error: 'Anexo não encontrado.' });
+    const { fileData: _omitted, ...metadata } = file;
+    return res.json({ attachment: metadata });
+  } catch (err) {
+    return res.status(500).json({ error: 'Erro ao consultar anexo.' });
   }
 });
 
@@ -1113,7 +2008,7 @@ router.post('/attachments', (req: AuthRequest, res) => {
         mimeType: req.file.mimetype,
         sizeBytes: req.file.size,
         fileData: base64Data,
-        uploadedBy: req.user?.email || 'admin',
+        uploadedBy: isSuperAdminRecord(req.user) ? 'Super Admin' : req.user?.email || 'admin',
       });
 
       const created = {
@@ -1136,7 +2031,8 @@ router.post('/attachments', (req: AuthRequest, res) => {
 
 router.get('/attachments/:id/download', async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de anexo inválido.' });
     const file = await repo.findOneWhere('attachments', { id });
     if (!file) return res.status(404).json({ error: 'Anexo não encontrado.' });
     const buffer = Buffer.from(file.fileData, 'base64');
@@ -1150,7 +2046,8 @@ router.get('/attachments/:id/download', async (req, res) => {
 
 router.delete('/attachments/:id', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID de anexo inválido.' });
     const [deleted] = await repo.deleteWhere('attachments', { id });
     if (!deleted) return res.status(404).json({ error: 'Anexo não encontrado.' });
     await logAudit(req.user, 'DELETE_ATTACHMENT', 'attachments', `Anexo ${deleted.originalName} excluído.`);
